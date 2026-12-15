@@ -71,15 +71,127 @@ local function getOnlineFriends()
 end
 
 --------------------------------------------------------------------------------
+-- Game names: look up the real game name from the place id (cached)
+--------------------------------------------------------------------------------
+
+local MarketplaceService = game:GetService("MarketplaceService")
+local placeNames = {}   -- [placeId] = name, or false while loading / failed
+
+local function gameName(placeId)
+    if not placeId or placeId == 0 then return nil end
+    local cached = placeNames[placeId]
+    if cached ~= nil then return cached or nil end
+    placeNames[placeId] = false
+    local ok, info = pcall(MarketplaceService.GetProductInfo, MarketplaceService, placeId)
+    if ok and type(info) == "table" and type(info.Name) == "string" and info.Name ~= "" then
+        placeNames[placeId] = info.Name
+        return info.Name
+    end
+    placeNames[placeId] = nil   -- allow a retry next time
+    return nil
+end
+
+-- fill in game names for everyone in a game (runs in the background)
+local function addGameNames(list)
+    local jobs = 0
+    for _, f in ipairs(list) do
+        if f.inGame and f.placeId and not f.gameName then
+            jobs = jobs + 1
+            task.spawn(function()
+                f.gameName = gameName(f.placeId)
+                jobs = jobs - 1
+            end)
+        end
+    end
+    local t0 = os.clock()
+    while jobs > 0 and os.clock() - t0 < 4 do task.wait() end
+end
+
+--------------------------------------------------------------------------------
+-- Cache: friends are fetched in the background so the page opens instantly
+--------------------------------------------------------------------------------
+
+local CACHE_FRESH = 15        -- seconds a fetched list counts as fresh
+local friendsCache, cacheTime = nil, 0
+local fetching = false
+local onFriendsUpdated        -- set by the page while it's open
+
+local function refreshFriends(force)
+    if fetching then return end
+    if not force and friendsCache and os.clock() - cacheTime < CACHE_FRESH then return end
+    fetching = true
+    task.spawn(function()
+        local list = getOnlineFriends()
+        if list then addGameNames(list) end
+        fetching = false
+        if list then
+            friendsCache, cacheTime = list, os.clock()
+            if onFriendsUpdated then pcall(onFriendsUpdated) end
+        elseif onFriendsUpdated and not friendsCache then
+            pcall(onFriendsUpdated)   -- lets the page show "couldn't load"
+        end
+    end)
+end
+
+-- warm the cache now, and keep it warm every 30s in the background
+task.spawn(function()
+    while true do
+        refreshFriends(true)
+        task.wait(30)
+    end
+end)
+
+--------------------------------------------------------------------------------
 -- Join with retries
 --------------------------------------------------------------------------------
 
 local setStatus
 local token = 0
+local lastTarget          -- friend we're trying to join (for the fallback link)
+
+-- Roblox link that opens the game straight into your friend's server
+local function joinLink(f)
+    return ("roblox://experiences/start?placeId=%s&gameInstanceId=%s"):format(
+        tostring(f.placeId), tostring(f.jobId))
+end
+
+-- When an in-game teleport is blocked, copy the link so you can join from outside
+local function offerLink(f, reason)
+    local copied = false
+    if type(setclipboard) == "function" then
+        copied = pcall(setclipboard, joinLink(f))
+    end
+    if setStatus then
+        if copied then
+            setStatus((reason and (reason .. " · ") or "") ..
+                "Join link copied: paste it in your browser's address bar")
+        else
+            setStatus((reason and (reason .. " · ") or "") .. "Join them from the Roblox app instead")
+        end
+    end
+    print("[Friends] join link for " .. f.display .. ": " .. joinLink(f))
+end
+
+-- turn Roblox's teleport error into something readable
+local function explain(result, message)
+    local r = tostring(result)
+    local m = tostring(message or "")
+    if r:find("Unauthorized") or m:lower():find("restricted") or m:lower():find("third") then
+        return "This game blocks teleports to other games"
+    elseif r:find("GameFull") or m:lower():find("full") then
+        return "Their server is full"
+    elseif r:find("GameEnded") or m:lower():find("ended") or m:lower():find("not found") then
+        return "Their server closed"
+    elseif r:find("Flooded") then
+        return "Too many teleports, wait a few seconds"
+    end
+    return "Join failed (" .. (m ~= "" and m or r) .. ")"
+end
 
 local function joinFriend(f)
     if joining then return end
     joining = true
+    lastTarget = f
     token = token + 1
     local my = token
 
@@ -100,7 +212,7 @@ local function joinFriend(f)
             end
         end
         joining = false
-        if setStatus then setStatus("Couldn't join " .. f.display .. ". Their server may be full or private.") end
+        offerLink(f, "Couldn't join " .. f.display)
     end)
 end
 
@@ -109,7 +221,12 @@ TS.TeleportInitFailed:Connect(function(p, result, message)
     warn("[Friends] teleport failed:", tostring(result), tostring(message))
     joining = false
     token = token + 1
-    if setStatus then setStatus("Join failed: " .. tostring(message or result)) end
+    local reason = explain(result, message)
+    if lastTarget and not reason:find("full") and not reason:find("closed") then
+        offerLink(lastTarget, reason)
+    elseif setStatus then
+        setStatus(reason)
+    end
 end)
 
 --------------------------------------------------------------------------------
@@ -136,6 +253,7 @@ end
 local function closePage()
     pageOpen = false
     setStatus = nil
+    onFriendsUpdated = nil
     if pageGui then pageGui:Destroy(); pageGui = nil end
 end
 
@@ -225,13 +343,13 @@ local function openPage()
 
     local statusLbl = create("TextLabel", panel, {
         Text = "", Font = font(false), TextSize = 14, TextColor3 = SUB,
-        BackgroundTransparency = 1, Position = UDim2.new(0, 0, 1, -100),
-        Size = UDim2.new(1, 0, 0, 20), TextTruncate = Enum.TextTruncate.AtEnd,
+        BackgroundTransparency = 1, Position = UDim2.new(0, 20, 1, -110),
+        Size = UDim2.new(1, -40, 0, 36), TextWrapped = true,
     })
     setStatus = function(t) if statusLbl.Parent then statusLbl.Text = t end end
 
     darkButton(panel, "Refresh", UDim2.fromOffset(150, 44), UDim2.new(0.5, -158, 1, -68),
-        function() fillList(list, countLbl) end)
+        function() fillList(list, countLbl, true) end)
     darkButton(panel, "Close", UDim2.fromOffset(150, 44), UDim2.new(0.5, 8, 1, -68),
         function()
             joining = false
@@ -242,85 +360,85 @@ local function openPage()
     fillList(list, countLbl)
 end
 
-function fillList(list, countLbl)
+local function drawRows(list, countLbl, friends)
     for _, c in ipairs(list:GetChildren()) do
         if c:IsA("Frame") then c:Destroy() end
     end
-    countLbl.Text = "Loading..."
+    if not friends then
+        countLbl.Text = "Couldn't load friends"
+        return
+    end
 
-    task.spawn(function()
-        local friends = getOnlineFriends()
+    local joinable = 0
+    for _, f in ipairs(friends) do if f.joinable then joinable = joinable + 1 end end
+    countLbl.Text = #friends .. " online  ·  " .. joinable .. " joinable"
+
+    if #friends == 0 then return end
+    for i, f in ipairs(friends) do
+        local row = create("Frame", list, {
+            LayoutOrder = i, Size = UDim2.new(1, 0, 0, 64),
+            BackgroundColor3 = ROW, BorderSizePixel = 0,
+        })
+        create("UICorner", row, { CornerRadius = UDim.new(0, 8) })
+
+        -- avatar
+        local avatar = create("ImageLabel", row, {
+            BackgroundColor3 = Color3.fromRGB(40, 40, 44), BorderSizePixel = 0,
+            Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(44, 44),
+            -- loads straight away, no waiting on a thumbnail request
+            Image = "rbxthumb://type=AvatarHeadShot&id=" .. tostring(f.userId) .. "&w=48&h=48",
+        })
+        create("UICorner", avatar, { CornerRadius = UDim.new(1, 0) })
+
+        -- online dot
+        local dot = create("Frame", row, {
+            BackgroundColor3 = f.inGame and GREEN or Color3.fromRGB(70, 140, 230),
+            BorderSizePixel = 0, Position = UDim2.fromOffset(42, 42), Size = UDim2.fromOffset(12, 12),
+        })
+        create("UICorner", dot, { CornerRadius = UDim.new(1, 0) })
+        create("UIStroke", dot, { Color = ROW, Thickness = 2 })
+
+        create("TextLabel", row, {
+            Text = f.display .. "  <font color='#8a8a90'>@" .. f.name .. "</font>",
+            RichText = true, Font = font(true), TextSize = 16, TextColor3 = TEXT,
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+            BackgroundTransparency = 1, Position = UDim2.fromOffset(66, 12),
+            Size = UDim2.new(1, -180, 0, 20),
+        })
+        create("TextLabel", row, {
+            Text = f.sameServer and "In your server"
+                or (f.inGame and (f.gameName or f.location))
+                or f.location,
+            Font = font(false), TextSize = 14,
+            TextColor3 = f.inGame and GREEN or SUB,
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+            BackgroundTransparency = 1, Position = UDim2.fromOffset(66, 34),
+            Size = UDim2.new(1, -180, 0, 18),
+        })
+
+        if f.joinable and not f.sameServer then
+            blueButton(row, "Join", UDim2.fromOffset(90, 38), UDim2.new(1, -100, 0.5, -19),
+                function() joinFriend(f) end)
+        end
+    end
+end
+
+function fillList(list, countLbl, force)
+    -- show what we already have right away
+    if friendsCache then
+        drawRows(list, countLbl, friendsCache)
+    else
+        countLbl.Text = "Loading..."
+    end
+
+    -- redraw when fresh data arrives (keeps your scroll position)
+    onFriendsUpdated = function()
         if not list.Parent then return end
-
-        if not friends then
-            countLbl.Text = "Couldn't load friends"
-            return
-        end
-
-        local joinable = 0
-        for _, f in ipairs(friends) do if f.joinable then joinable = joinable + 1 end end
-        countLbl.Text = #friends .. " online  ·  " .. joinable .. " joinable"
-
-        if #friends == 0 then
-            create("Frame", list, { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 40) })
-            return
-        end
-
-        for i, f in ipairs(friends) do
-            local row = create("Frame", list, {
-                LayoutOrder = i, Size = UDim2.new(1, 0, 0, 64),
-                BackgroundColor3 = ROW, BorderSizePixel = 0,
-            })
-            create("UICorner", row, { CornerRadius = UDim.new(0, 8) })
-
-            -- avatar
-            local avatar = create("ImageLabel", row, {
-                BackgroundColor3 = Color3.fromRGB(40, 40, 44), BorderSizePixel = 0,
-                Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(44, 44),
-                Image = thumbCache[f.userId] or "",
-            })
-            create("UICorner", avatar, { CornerRadius = UDim.new(1, 0) })
-            if not thumbCache[f.userId] then
-                task.spawn(function()
-                    local ok, img = pcall(Players.GetUserThumbnailAsync, Players, f.userId,
-                        Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size48x48)
-                    if ok and img then
-                        thumbCache[f.userId] = img
-                        if avatar.Parent then avatar.Image = img end
-                    end
-                end)
-            end
-
-            -- online dot
-            local dot = create("Frame", row, {
-                BackgroundColor3 = f.inGame and GREEN or Color3.fromRGB(70, 140, 230),
-                BorderSizePixel = 0, Position = UDim2.fromOffset(42, 42), Size = UDim2.fromOffset(12, 12),
-            })
-            create("UICorner", dot, { CornerRadius = UDim.new(1, 0) })
-            create("UIStroke", dot, { Color = ROW, Thickness = 2 })
-
-            create("TextLabel", row, {
-                Text = f.display .. "  <font color='#8a8a90'>@" .. f.name .. "</font>",
-                RichText = true, Font = font(true), TextSize = 16, TextColor3 = TEXT,
-                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
-                BackgroundTransparency = 1, Position = UDim2.fromOffset(66, 12),
-                Size = UDim2.new(1, -180, 0, 20),
-            })
-            create("TextLabel", row, {
-                Text = f.sameServer and "In your server" or f.location,
-                Font = font(false), TextSize = 14,
-                TextColor3 = f.inGame and GREEN or SUB,
-                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
-                BackgroundTransparency = 1, Position = UDim2.fromOffset(66, 34),
-                Size = UDim2.new(1, -180, 0, 18),
-            })
-
-            if f.joinable and not f.sameServer then
-                blueButton(row, "Join", UDim2.fromOffset(90, 38), UDim2.new(1, -100, 0.5, -19),
-                    function() joinFriend(f) end)
-            end
-        end
-    end)
+        local y = list.CanvasPosition.Y
+        drawRows(list, countLbl, friendsCache)
+        list.CanvasPosition = Vector2.new(0, y)
+    end
+    refreshFriends(force)
 end
 
 --------------------------------------------------------------------------------
@@ -421,7 +539,10 @@ local function watchMenu()
     end)
 end
 
-GS.MenuOpened:Connect(watchMenu)
+GS.MenuOpened:Connect(function()
+    refreshFriends(false)
+    watchMenu()
+end)
 GS.MenuClosed:Connect(function()
     if button then button:Destroy(); button = nil end
     if credit then credit:Destroy(); credit = nil end
