@@ -331,9 +331,14 @@ local function openPage()
     pageOpen = true
     closeEscMenu()
 
-    pageGui = create("ScreenGui", (gethui and gethui()) or CoreGui, {
-        Name = "FriendsJoinPage", IgnoreGuiInset = true, ResetOnSpawn = false, DisplayOrder = 2147483000,
-    })
+    -- parented straight to CoreGui (gethui only as a fallback if CoreGui is blocked)
+    pageGui = Instance.new("ScreenGui")
+    pageGui.Name, pageGui.IgnoreGuiInset, pageGui.ResetOnSpawn = "FriendsJoinPage", true, false
+    pageGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    pageGui.DisplayOrder = 999
+    local ok = pcall(function() pageGui.Parent = CoreGui end)
+    if not ok and gethui then ok = pcall(function() pageGui.Parent = gethui() end) end
+    if not ok then pageOpen = false; pageGui:Destroy(); pageGui = nil; return end
     create("Frame", pageGui, { Size = UDim2.fromScale(1, 1), BackgroundColor3 = BLACK,
         BackgroundTransparency = 0.45, BorderSizePixel = 0 })
     create("TextButton", pageGui, { Text = "", Modal = true, BackgroundTransparency = 1 }) -- frees the mouse
