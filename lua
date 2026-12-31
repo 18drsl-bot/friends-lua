@@ -2,8 +2,19 @@
 if not game:IsLoaded() then game.Loaded:Wait() end
 
 local env = getgenv and getgenv() or _G
-if env.__FriendsJoinLoaded then return end
-env.__FriendsJoinLoaded = true
+local VERSION = "v5"
+if env.__FriendsJoinLoaded then
+    local running = env.__FriendsJoinLoaded
+    local msg = running == VERSION and VERSION .. " is already running."
+        or "An older version is still running. Remove it from your executor's autoexec folder, then rejoin."
+    warn("[Friends] " .. msg)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification",
+            { Title = "Friends " .. VERSION .. " didn't start", Text = msg, Duration = 12 })
+    end)
+    return
+end
+env.__FriendsJoinLoaded = VERSION
 
 local CoreGui = game:GetService("CoreGui")
 local Players = game:GetService("Players")
@@ -283,12 +294,28 @@ end)
 
 local function status(t) if setStatus then setStatus(t) end end
 
+local function serverLink(f)
+    return ("roblox://experiences/start?placeId=%s&gameInstanceId=%s"):format(f.placeId, f.jobId)
+end
+
 -- teleport blocked? copy a link that opens Roblox straight into their server
 local function offerLink(f, reason)
-    local link = ("roblox://experiences/start?placeId=%s&gameInstanceId=%s"):format(f.placeId, f.jobId)
+    local link = serverLink(f)
     print("[Friends] join link for " .. f.display .. ": " .. link)
     local copied = setclipboard and pcall(setclipboard, link)
     status(reason .. " · " .. (copied and "Join link copied: paste it in your browser" or "Join from the Roblox app"))
+end
+
+-- copies a link and shows "Copied!" on the button for a moment
+local function copyLink(link, what, b, normalText)
+    local copy = setclipboard or toclipboard
+    if copy and pcall(copy, link) then
+        status("Copied " .. what)
+        b.Text = "Copied!"
+        task.delay(1.5, function() b.Text = normalText end)
+    else
+        status(link) -- no clipboard support, so show it instead
+    end
 end
 
 local function join(f)
@@ -397,8 +424,15 @@ local function newRow(list, f)
         TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
         Position = UDim2.fromOffset(66, 34), Size = UDim2.new(1, -180, 0, 18),
     })
-    r.join = makeButton(r.frame, "Join", NAVY, NAVY_HOVER, UDim2.fromOffset(90, 38),
+    r.join = makeButton(r.frame, "Play", NAVY, NAVY_HOVER, UDim2.fromOffset(90, 38),
         UDim2.new(1, -100, 0.5, -19), function() if r.friend.joinable then join(r.friend) end end)
+    r.game = makeButton(r.frame, "Copy link", BLACK, BLACK_HOVER, UDim2.fromOffset(90, 38),
+        UDim2.new(1, -198, 0.5, -19), function()
+            local now = r.friend
+            if now.placeId then
+                copyLink("https://www.roblox.com/games/" .. now.placeId, "link to " .. now.location, r.game, "Copy link")
+            end
+        end)
     r.frame.Parent = list
     return r
 end
@@ -412,6 +446,17 @@ local function updateRow(r, f, order)
     r.name.TextTransparency = f.online and 0 or 0.35
     r.avatar.ImageTransparency = f.online and 0 or 0.35
     r.join.Visible = f.joinable and not f.sameServer
+    r.game.Visible = f.placeId ~= nil
+    -- line the visible buttons up from the right; text uses whatever space is left
+    local taken = 0
+    for _, b in ipairs({ r.join, r.game }) do
+        if b.Visible then
+            taken += 98
+            b.Position = UDim2.new(1, -taken - 2, 0.5, -19)
+        end
+    end
+    taken += 76
+    r.name.Size, r.place.Size = UDim2.new(1, -taken, 0, 20), UDim2.new(1, -taken, 0, 18)
 end
 
 local function drawRows(list, countLbl)
@@ -484,11 +529,11 @@ local function openPage()
 
     local panel = create("Frame", pageGui, {
         AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-        Size = UDim2.fromOffset(520, 520), BackgroundColor3 = BLACK, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(600, 520), BackgroundColor3 = BLACK, BorderSizePixel = 0,
     })
     round(panel)
 
-    label(panel, { Text = "Friends", Font = FONT_BOLD, TextSize = 26, TextColor3 = TEXT,
+    label(panel, { Text = "Friends  <font size='14' color='#8a8a90'>" .. VERSION .. "</font>", RichText = true, Font = FONT_BOLD, TextSize = 26, TextColor3 = TEXT,
         Position = UDim2.fromOffset(0, 26), Size = UDim2.new(1, 0, 0, 30) })
     local countLbl = label(panel, { Text = "", TextSize = 14, TextColor3 = SUB,
         Position = UDim2.fromOffset(0, 58), Size = UDim2.new(1, 0, 0, 18) })
